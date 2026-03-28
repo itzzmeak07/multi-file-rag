@@ -1,0 +1,9 @@
+huggingface-hub 
+llama-cpp-python 
+langchain 
+langchain-community 
+langchain-core 
+langchain-text-splitters 
+chromadb 
+sentence-transformers 
+pypdf
