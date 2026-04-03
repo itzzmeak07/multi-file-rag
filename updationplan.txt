@@ -1,0 +1,12 @@
+should read the all types of files
+
+
+👉 LangGraph / Agent system
+👉 Auto Pandas code generation
+👉 Multi-step reasoning (Excel + PDF together)
+👉 UI (Streamlit / React)
+👉 Deployment
+
+
+LLM 10 model list with explaination
+cross encoder (reranking) 5 model list with explaination

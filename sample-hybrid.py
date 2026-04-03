@@ -95,7 +95,91 @@ Row data:
                 )
             )
 
+# -----------------------------
+# Load CSV Files
+# -----------------------------
+for csv_file in docs_path.glob("*.csv"):
+    print(f"Loading CSV: {csv_file}")
+    
+    df = pd.read_csv(csv_file)
+    table_info = f"This table contains columns: {', '.join(df.columns)}."
+    
+    for i, row in df.iterrows():
+        row_text = f"""
+{table_info}
+Row data:
+{', '.join([f'{col} = {row[col]}' for col in df.columns])}.
+"""
+        docs.append(
+            Document(
+                page_content=row_text,
+                metadata={
+                    "source": csv_file.name,
+                    "row": i
+                }
+            )
+        )
+
+# -----------------------------
+# Load PPTX Files
+# -----------------------------
+try:
+    from pptx import Presentation
+except ImportError:
+    print("Warning: python-pptx not installed. Skipping PPTX files.")
+    Presentation = None
+
+if Presentation:
+    for pptx_file in docs_path.glob("*.pptx"):
+        print(f"Loading PPTX: {pptx_file}")
+        
+        pres = Presentation(str(pptx_file))
+        for slide_num, slide in enumerate(pres.slides, 1):
+            slide_text = f"Slide {slide_num}:\n"
+            
+            for shape in slide.shapes:
+                if hasattr(shape, "text"):
+                    slide_text += shape.text + "\n"
+            
+            if slide_text.strip():
+                docs.append(
+                    Document(
+                        page_content=slide_text,
+                        metadata={
+                            "source": pptx_file.name,
+                            "slide": slide_num
+                        }
+                    )
+                )
+
+# -----------------------------
+# Load Text Files
+# -----------------------------
+for txt_file in docs_path.glob("*.txt"):
+    print(f"Loading TXT: {txt_file}")
+    
+    try:
+        with open(txt_file, 'r', encoding='utf-8') as f:
+            content = f.read()
+            
+        docs.append(
+            Document(
+                page_content=content,
+                metadata={
+                    "source": txt_file.name
+                }
+            )
+        )
+    except Exception as e:
+        print(f"Error loading {txt_file}: {e}")
+
 print(f"Total documents loaded: {len(docs)}")
+
+# NOTE:
+# Excel/CSV loaded twice for optimal performance:
+# 1. As text documents → for RAG (vector search + semantic understanding)
+# 2. As DataFrames → for structured queries (exact max/search calculations)
+# This is intentional design: RAG needs raw text, structured engine needs tabular format
 
 # -----------------------------
 # 5. SPLIT TEXT
@@ -232,15 +316,144 @@ qa = create_retrieval_chain(
 )
 
 # -----------------------------
-# 9. CHAT LOOP (SAFE VERSION)
+# STRUCTURED DATA (Excel + CSV)
 # -----------------------------
-print("\n✅ RAG Ready!\n")
+import pandas as pd
+
+excel_data = {}
+csv_data = {}
+
+# Load Excel (DataFrames)
+for excel_file in docs_path.glob("*.xlsx"):
+    sheets = pd.read_excel(excel_file, sheet_name=None)
+
+    for sheet_name, df in sheets.items():
+        key = f"{excel_file.stem}_{sheet_name}".lower()
+        excel_data[key] = df
+
+# Load CSV
+for csv_file in docs_path.glob("*.csv"):
+    df = pd.read_csv(csv_file)
+    csv_data[csv_file.stem.lower()] = df
+
+print("\n[STRUCTURED DATA LOADED]")
+print(f"Excel sheets: {len(excel_data)}")
+print(f"CSV files: {len(csv_data)}")
+
+# -----------------------------
+# EXCEL + CSV ENGINE
+# -----------------------------
+def handle_structured_query(query):
+    query_lower = query.lower()
+
+    # ---------- EXCEL ----------
+    for name, df in excel_data.items():
+
+        if not isinstance(df, pd.DataFrame):
+            continue
+
+        # MAX / HIGHEST
+        if "highest" in query_lower or "max" in query_lower:
+            numeric_keywords = ["mark", "score", "sem", "grade", "percentage", "average"]
+            for col in df.columns:
+                if any(word in col.lower() for word in numeric_keywords):
+                    # Error handling: skip empty columns
+                    if df[col].dropna().empty:
+                        continue
+                    
+                    row = df.loc[df[col].idxmax()]
+                    name_col = next((c for c in df.columns if "name" in c.lower()), None)
+
+                    if name_col:
+                        return f"[Excel:{name}] {row[name_col]} has highest {col} = {row[col]}"
+
+        # SEARCH
+        df_str = df.astype(str).apply(lambda x: x.str.lower())
+
+        mask = df_str.apply(
+            lambda row: any(word in " ".join(row.values) for word in query_lower.split()),
+            axis=1
+        )
+
+        results = df[mask]
+
+        if not results.empty:
+            return f"[Excel:{name}]\n{results.to_string(index=False)}"
+
+    # ---------- CSV ----------
+    for name, df in csv_data.items():
+
+        if not isinstance(df, pd.DataFrame):
+            continue
+
+        # MAX / HIGHEST (same logic as Excel)
+        if "highest" in query_lower or "max" in query_lower:
+            numeric_keywords = ["mark", "score", "sem", "grade", "percentage", "average"]
+            for col in df.columns:
+                if any(word in col.lower() for word in numeric_keywords):
+                    # Error handling: skip empty columns
+                    if df[col].dropna().empty:
+                        continue
+                    
+                    row = df.loc[df[col].idxmax()]
+                    name_col = next((c for c in df.columns if "name" in c.lower()), None)
+
+                    if name_col:
+                        return f"[CSV:{name}] {row[name_col]} has highest {col} = {row[col]}"
+
+        # SEARCH
+        df_str = df.astype(str).apply(lambda x: x.str.lower())
+
+        mask = df_str.apply(
+            lambda row: any(word in " ".join(row.values) for word in query_lower.split()),
+            axis=1
+        )
+
+        results = df[mask]
+
+        if not results.empty:
+            return f"[CSV:{name}]\n{results.to_string(index=False)}"
+
+    return None
+
+# -----------------------------
+# RAG ENGINE
+# -----------------------------
+def rag_answer(query):
+    # Use reranked_retriever for better relevance (ISSUE #2 FIX)
+    docs = reranked_retriever.get_relevant_documents(query)
+
+    context = "\n\n".join([doc.page_content for doc in docs])
+
+    return lc_llm.invoke(f"""
+Answer ONLY from context.
+
+Context:
+{context}
+
+Question: {query}
+""")
+
+# -----------------------------
+# WEAK ANSWER DETECTOR
+# -----------------------------
+def is_weak_answer(ans):
+    weak = [
+        "not provided", "no data", "cannot", "not found",
+        "no information", "i don't know", "unknown", "not available",
+        "no such", "doesn't exist", "unavailable", "unable"
+    ]
+    return any(w in ans.lower() for w in weak)
+
+# -----------------------------
+# 9. FINAL HYBRID CHAT LOOP
+# -----------------------------
+print("\n✅ HYBRID AI READY!\n")
 
 while True:
     try:
         query = input("Question: ").strip()
     except EOFError:
-        print("\nExiting...")
         break
 
     if query.lower() in ["exit", "quit"]:
@@ -249,21 +462,45 @@ while True:
     if not query:
         continue
 
-    query = query + " (if this is about tabular data, answer precisely from rows)"
-
+    # IMPROVEMENT 1: Query Normalization
+    query_lower = query.lower().strip()
+    
     try:
-        docs = retriever.invoke(query)
+        # IMPROVEMENT 2: Debug Logging
+        print("📌 Query:", query)
+        
+        print("🔍 Trying Structured Data (Excel/CSV)...")
 
-        # Rerank
-        docs = rerank_documents(query, docs, top_k=2)
+        structured_ans = handle_structured_query(query)
 
-        context = "\n\n".join([doc.page_content for doc in docs])
+        if structured_ans:
+            # IMPROVEMENT 3: Engine Confidence
+            print("✅ Structured match found")
+            print("\nAnswer:\n", structured_ans)
+            print("\n" + "-"*50 + "\n")
+            continue
 
-        response = lc_llm.invoke(f"Context:\n{context}\n\nQuestion: {query}")
+        # IMPROVEMENT 3: Engine Confidence
+        print("⚠ Using fallback RAG (PDF/TXT/PPTX)...")
 
-        print("\nAnswer:\n", response)
+        rag = rag_answer(query)
+
+        if is_weak_answer(rag):
+            print("⚠ Weak RAG answer detected, retrying structured data...")
+
+            structured_ans = handle_structured_query(query)
+
+            if structured_ans:
+                print("✅ Structured match found on retry")
+                print("\nAnswer:\n", structured_ans)
+                continue
+            else:
+                print("ℹ No structured data match, using RAG result")
+
+        print("✅ RAG answer selected")
+        print("\nAnswer:\n", rag)
 
     except Exception as e:
-        print("\nError:", str(e))
+        print("\n❌ Error:", str(e))
 
-    print("\n" + "-" * 50 + "\n")
+    print("\n" + "-"*50 + "\n")

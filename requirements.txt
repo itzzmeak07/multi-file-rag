@@ -7,3 +7,5 @@ langchain-text-splitters
 chromadb 
 sentence-transformers 
 pypdf
+python-pptx
+pandas
